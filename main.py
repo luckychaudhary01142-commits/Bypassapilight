@@ -42,7 +42,7 @@ def _load_dotenv(path=".env"):
             with open(example, "w") as f:
                 f.write(
                     "# Admin panel password (default: felix56)\n"
-                    "ADMIN_PASSWORD=felix56\n\n"
+                    "ADMIN_PASSWORD=chaudhary\n\n"
                     "# Flask secret key\n"
                     "SECRET_KEY=change_this_to_random_string\n"
                 )
@@ -84,7 +84,7 @@ from datetime import datetime, timezone
 from functools import wraps
 
 # ==================== CONFIG ====================
-ADMIN_PASSWORD  = 'felix56'
+ADMIN_PASSWORD  = 'chaudhary'
 
 # Group 1 — DZHQ
 DZHQ_BOT        = "@DZHQ_BypassBot"
@@ -96,7 +96,7 @@ NICK_BOT        = "@Nick_Bypass_Bot"
 # Group 3 — Alex Bypass Bot (DM mode) — races against the Alex HTTP API
 ALEX_BOT        = "@alexbypassbot"
 
-DEVELOPER       = "@Felix_bhai"
+DEVELOPER       = "@lightxflash"
 PORT            = int(os.environ.get('PORT', 5000))
 SECRET_KEY      = (
     os.environ.get("SECRET_KEY")
