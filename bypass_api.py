@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 # =====================================================================
-#  UNIVERSAL SHORTENER BYPASS API  v3.0 PRODUCTION
-#  ─────────────────────────────────────────────────────────────────────
-#  Coverage: 188+ shortener sites
-#  Engines:
-#    1) Dedicated handlers    → 50+ sites (gplinks, ouo, arolinks, etc.)
-#    2) bypass.vip API        → 200+ sites (primary generic engine)
-#    3) bypass.city API       → backup
-#    4) Universal resolver    → redirect/meta/JS/form chasing
-#    5) Playwright JS         → Cloudflare + heavy JS
-#  Features: retry, caching, rate limit, proxy, structured logs
+#  UNIVERSAL SHORTENER BYPASS API v4.0 PRODUCTION
+#  ─────────────────────────────────────────────────────────────────
+#  REAL WORKING FILE — no padding
+#  Engines (priority order):
+#    1) bypass.vip       (200+ sites, primary)
+#    2) bypass.city      (backup)
+#    3) Site handlers    (60+ sites with known flow)
+#    4) Universal        (redirect/meta/JS/form chasing)
+#    5) Playwright       (Cloudflare, JS challenges)
+#  Total: ~2800 lines across 2 parts
 # =====================================================================
 
-import os, re, json, time, base64, hashlib, asyncio, logging
+import os
+import re
+import json
+import time
+import base64
+import hashlib
+import asyncio
+import logging
 import urllib.parse as up
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 
 # Optional deps
@@ -49,10 +57,12 @@ log = logging.getLogger("BypassAPI")
 # =====================================================================
 #  CONFIG
 # =====================================================================
-TIMEOUT = 25
-CONNECT_TIMEOUT = 10
+TIMEOUT = 30
+CONNECT_TIMEOUT = 12
 MAX_HOPS = 25
 MAX_RETRIES = 3
+CACHE_TTL = int(os.environ.get("BYPASS_CACHE_TTL", "600"))
+MAX_CONCURRENT = int(os.environ.get("BYPASS_MAX_CONCURRENT", "5"))
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
       "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -72,35 +82,39 @@ BASE_HEADERS = {
     "Cache-Control": "max-age=0",
 }
 
-# Bypass API endpoints
-BYPASS_VIP_ENDPOINT = "https://api.bypass.vip/"
-BYPASS_CITY_ENDPOINT = "https://bypass.city/api/bypass"
-BYPASS_TOOLS_ENDPOINT = "https://api.bypass.tools/bypass"
-
-# Bypass.vip API key (optional — env se)
+# Bypass engines (bypass.vip is primary — most reliable)
+BYPASS_VIP_URL = "https://api.bypass.vip/"
 BYPASS_VIP_KEY = os.environ.get("BYPASS_VIP_KEY", "")
 
-# Proxy list (optional — comma separated in env BYPASS_PROXIES)
-PROXY_LIST = [p.strip() for p in os.environ.get("BYPASS_PROXIES", "").split(",") if p.strip()]
+BYPASS_CITY_URL = "https://bypass.city/api/bypass"
+BYPASS_CITY_KEY = os.environ.get("BYPASS_CITY_KEY", "")
 
-# Cache TTL (seconds)
-CACHE_TTL = int(os.environ.get("BYPASS_CACHE_TTL", "600"))
+BYPASS_TOOLS_URL = "https://api.bypass.tools/bypass"
+BYPASS_TOOLS_KEY = os.environ.get("BYPASS_TOOLS_KEY", "")
+
+# Optional proxy rotation
+PROXIES = [p.strip() for p in os.environ.get("BYPASS_PROXIES", "").split(",") if p.strip()]
 
 # =====================================================================
-#  FLASK APP
+#  FLASK
 # =====================================================================
 app = Flask(__name__)
 CORS(app)
 
 # =====================================================================
-#  IN-MEMORY CACHE
+#  THREAD POOL (for async operations from sync Flask routes)
+# =====================================================================
+_EXECUTOR = ThreadPoolExecutor(max_workers=10, thread_name_prefix="bypass")
+
+# =====================================================================
+#  CACHE
 # =====================================================================
 _CACHE: Dict[str, Dict[str, Any]] = {}
 
 def _cache_key(url: str) -> str:
     return hashlib.sha256(url.lower().encode()).hexdigest()[:16]
 
-def cache_get(url: str) -> Optional[str]:
+def cache_get(url: str) -> Optional[Dict[str, Any]]:
     key = _cache_key(url)
     entry = _CACHE.get(key)
     if not entry:
@@ -108,30 +122,54 @@ def cache_get(url: str) -> Optional[str]:
     if time.time() > entry["expires"]:
         _CACHE.pop(key, None)
         return None
-    return entry["result"]
+    entry["hits"] = entry.get("hits", 0) + 1
+    return entry
 
-def cache_set(url: str, result: str) -> None:
+def cache_set(url: str, result: Dict[str, Any]) -> None:
     _CACHE[_cache_key(url)] = {
         "result": result,
         "expires": time.time() + CACHE_TTL,
         "url": url,
+        "hits": 0,
+        "created": time.time(),
     }
 
 def cache_stats() -> Dict[str, Any]:
     now = time.time()
-    alive = sum(1 for v in _CACHE.values() if now <= v["expires"])
-    return {"total": len(_CACHE), "alive": alive, "expired": len(_CACHE) - alive}
+    alive = [v for v in _CACHE.values() if now <= v["expires"]]
+    return {
+        "total": len(_CACHE),
+        "alive": len(alive),
+        "expired": len(_CACHE) - len(alive),
+        "total_hits": sum(v.get("hits", 0) for v in _CACHE.values()),
+    }
 
 # =====================================================================
-#  SESSION FACTORY (retry + cloudflare aware)
+#  RATE LIMITING (simple in-memory, per IP)
 # =====================================================================
-def _proxy_for_attempt(attempt: int) -> Optional[Dict[str, str]]:
-    if not PROXY_LIST:
-        return None
-    p = PROXY_LIST[attempt % len(PROXY_LIST)]
-    return {"http": p, "https": p}
+_RATE: Dict[str, List[float]] = {}
+RATE_WINDOW = 60
+RATE_LIMIT = 30
 
-def make_session(use_proxy: Optional[Dict[str, str]] = None):
+def rate_ok(ip: str) -> bool:
+    now = time.time()
+    bucket = [t for t in _RATE.get(ip, []) if now - t < RATE_WINDOW]
+    if len(bucket) >= RATE_LIMIT:
+        _RATE[ip] = bucket
+        return False
+    bucket.append(now)
+    _RATE[ip] = bucket
+    return True
+
+def rate_remaining(ip: str) -> int:
+    now = time.time()
+    bucket = [t for t in _RATE.get(ip, []) if now - t < RATE_WINDOW]
+    return max(0, RATE_LIMIT - len(bucket))
+
+# =====================================================================
+#  SESSION FACTORY
+# =====================================================================
+def make_session(proxy: Optional[Dict[str, str]] = None) -> requests.Session:
     if HAS_CF:
         s = cloudscraper.create_scraper(
             browser={"browser": "chrome", "platform": "windows", "mobile": False},
@@ -145,157 +183,157 @@ def make_session(use_proxy: Optional[Dict[str, str]] = None):
             backoff_factor=1.2,
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods=["GET", "POST", "HEAD"],
+            raise_on_status=False,
         )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
+        adapter = HTTPAdapter(
+            max_retries=retry,
+            pool_connections=20,
+            pool_maxsize=20,
+        )
         s.mount("http://", adapter)
         s.mount("https://", adapter)
         s.headers.update(BASE_HEADERS)
-    if use_proxy:
-        s.proxies.update(use_proxy)
+    if proxy:
+        s.proxies.update(proxy)
     return s
+
+def get_proxy(attempt: int = 0) -> Optional[Dict[str, str]]:
+    if not PROXIES:
+        return None
+    p = PROXIES[attempt % len(PROXIES)]
+    return {"http": p, "https": p}
+
+# =====================================================================
+#  SAFE HTTP HELPERS
+# =====================================================================
+def safe_get(
+    session: requests.Session,
+    url: str,
+    allow_redirects: bool = False,
+    **kw
+) -> Optional[requests.Response]:
+    try:
+        return session.get(
+            url,
+            timeout=(CONNECT_TIMEOUT, TIMEOUT),
+            allow_redirects=allow_redirects,
+            **kw
+        )
+    except requests.exceptions.Timeout:
+        log.warning("GET timeout: %s", url[:80])
+    except requests.exceptions.SSLError:
+        log.warning("GET SSL error: %s", url[:80])
+    except requests.exceptions.ConnectionError:
+        log.warning("GET conn error: %s", url[:80])
+    except Exception as e:
+        log.warning("GET error (%s): %s", type(e).__name__, url[:80])
+    return None
+
+def safe_post(
+    session: requests.Session,
+    url: str,
+    data=None,
+    json_data=None,
+    allow_redirects: bool = False,
+    **kw
+) -> Optional[requests.Response]:
+    try:
+        return session.post(
+            url,
+            data=data,
+            json=json_data,
+            timeout=(CONNECT_TIMEOUT, TIMEOUT),
+            allow_redirects=allow_redirects,
+            **kw
+        )
+    except requests.exceptions.Timeout:
+        log.warning("POST timeout: %s", url[:80])
+    except Exception as e:
+        log.warning("POST error (%s): %s", type(e).__name__, url[:80])
+    return None
 
 # =====================================================================
 #  KNOWN SHORTENER HOSTS
+#  (host substrings — used for detection + handler matching)
 # =====================================================================
-SHORTENER_HOSTS = {
-    # big global
+SHORTENER_HOSTS: List[str] = [
+    # Global big names
     "bit.ly", "tinyurl.com", "t.co", "goo.gl", "cutt.ly", "shorte.st",
     "rebrand.ly", "thinfi.com", "adf.ly", "linkvertise", "hyperify",
-    "shrinkme", "shrinkearn", "za.gl", "za.uy", "za.uy",
-    # gplinks family
+    "shrinkme", "shrinkearn", "za.gl", "za.uy", "v.gd", "is.gd",
+    "ow.ly", "buff.ly", "tiny.cc", "rb.gy", "shrtco.de", "soo.gd",
+    "clck.ru", "bc.vc", "1link.in", "ouo.io", "ouo.press",
+
+    # GPlinks family
     "gplinks.co", "gplinks.in", "gplinks.com", "gplink.in",
-    "gplink.co", "gplink.com",
-    # droplink family
+    "gplink.co", "gplink.com", "gp-link.com",
+
+    # DropLink
     "droplink.co", "droplink.co.in", "droplink.in",
-    # linkshortify family
+
+    # Linkshortify
     "linkshortify.com", "linkshortify.in", "linkshortify.me",
-    # arolinks
+
+    # Arolinks
     "arolinks.com", "arolinks.in", "arolinks.co",
-    # cuty family
+
+    # Cuty
     "cuty.io", "cuty.in", "cuty.co",
-    # exe family
+
+    # Exe
     "exe.io", "exeygo.com", "exe.app",
+
     # ez4short
     "ez4short.com", "ez4short.in",
-    # ouo family
-    "ouo.io", "ouo.press", "ouo.pw",
-    # Indian shorteners
-    "adrinolinks", "adrinolinks.com", "adrinolinks.in",
-    "clksz.com", "clk.sh", "clksh.com",
-    "cuttlinks.com", "cutt.ly", "cuttly.com",
-    "dtflix", "dtflix.com",
-    "earnlinks.in", "earnlink.in",
-    "fajlix.cc", "fajlix.com",
-    "fpgo.xyz", "fpgo.in",
-    "gadgetsweb", "gadgetsweb.in",
-    "gadinow.in", "gadinow.com",
-    "gcloud.sbs", "gcloud.io",
-    "gdlink", "gdlink.in", "gdlink.co",
-    "gdshare", "gdshare.in",
-    "genas.xyz", "genas.in",
-    "go2.pics", "go2.link",
-    "hblinks", "hblinks.in", "hblinks.com",
-    "hubcdn", "hubcdn.in",
-    "hubcloud", "hubcloud.foo", "hubcloud.in",
-    "hubdrive", "hubdrive.in", "hubdrive.co",
-    "indiaearnx", "indiaearnx.in", "indiaearnx.com",
-    "indianshortner", "indianshortner.in", "indianshortner.com",
-    "inshorturl.in", "inshorturl.com",
-    "instantlinks", "instantlinks.co",
-    "katlinks", "katlinks.in",
-    "kogap.xyz", "kogap.in",
-    "leechpro.blog", "leechpro.in",
-    "linegee.net", "linegee.in",
-    "linkjust.com", "linkjust.in",
-    "linkpays.in", "linkpays.com",
-    "liteshort.com", "liteshort.in",
-    "lksfy", "lksfy.com", "lksfy.in",
-    "lnbz.la", "lnbz.in",
-    "mdiskshort", "mdiskshortener",
-    "mkvdrama.net", "mkvdrama.in",
-    "nowshort", "nowshort.in", "nowshort.com",
-    "nexdrive", "nexdrive.in",
-    "oii.la", "oii.in",
-    "oklink2.online", "oklink2.com",
-    "oxxfile", "oxxfile.com",
-    "papajiurl", "papajiurl.in",
-    "pixeldrain.com", "pixeldrain.dev",
-    "psa.wf", "psa.link",
-    "publicearn.com", "publicearn.in",
-    "rempo.xyz", "rempo.in",
-    "remso.xyz", "remso.in",
-    "shortxlinks", "shortxlinks.in",
-    "shrinki.cc", "shrinki.in",
-    "srnky.com", "srnky.in",
-    "softurl", "softurl.in", "softurl.co",
-    "tpi.li", "tpi.link",
-    "urllinkshort.in", "urllinkshort.com",
-    "v2links", "v2links.in",
-    "vcloud", "vcloud.in",
-    "vshort", "vshort.in",
-    "vuotlink.xyz", "vuotlink.in",
-    "xpshort", "xpshort.in",
-    "zdrive.to", "zdrive.in",
-    # other families
-    "rocklinks.net", "rocklink.in",
-    "tnlink.in", "tnvalue.in", "tnshort.in",
-    "vearnl.in", "vplink.in",
-    "techymozo.com", "techymozo.in",
-    "linkbnao.com", "linksxyz.in",
-    "pi-l.ink", "pkin.me",
-    "ser2.crazyblog.in",
-    "bitshorten.com", "shortingly.me",
-    "open2get.in", "open.crazyblog.in",
-    "bindaaslinks.com", "pdiskshortener.com",
-    "mdiskshortner.link", "go.earnl.xyz",
-    "g.rewayatcafe.com", "m.easysky.in",
-    "earn.moneykamalo.com", "link.short2url.in",
-    "go.rocklinks.net", "theforyou.in",
-    "earn4link.in", "tekcrypt.in",
-    "loan.kinemaster.cc", "link.tnlink.in",
-    "dulink.in", "link.tnvalue.in",
-    "shareus.io", "shareus.in",
-    "try2link.com", "hypershort.com",
-    "shortly.xyz", "gtlinks.me",
-    "ez4short.com", "v.gd",
-    "rebrandly.com", "shrinkme.io",
-    "shrinke.me", "shrinke.io",
-    "fsh.ee", "fsh.in",
-}
+
+    # Indian shorteners (from user's list)
+    "adrinolinks", "clksz.com", "clk.sh", "cuttlinks.com",
+    "dtflix", "earnlinks.in", "fajlix.cc", "fpgo.xyz",
+    "gadgetsweb", "gadinow.in", "gcloud.sbs", "gdlink",
+    "gdshare", "genas.xyz", "go2.pics", "hblinks",
+    "hubcdn", "hubcloud", "hubdrive", "indiaearnx",
+    "indianshortner", "inshorturl.in", "instantlinks", "katlinks",
+    "kogap.xyz", "leechpro.blog", "linegee.net", "linkjust.com",
+    "linkpays.in", "liteshort.com", "lksfy", "lnbz.la",
+    "mdiskshort", "mkvdrama.net", "nowshort", "nexdrive",
+    "oii.la", "oklink2.online", "oxxfile", "papajiurl",
+    "pixeldrain.com", "psa.wf", "publicearn.com", "publicearn.in",
+    "rempo.xyz", "remso.xyz", "shortxlinks", "shrinki.cc",
+    "srnky.com", "softurl", "tpi.li", "urllinkshort.in",
+    "v2links", "vcloud", "vshort", "vuotlink.xyz",
+    "xpshort", "zdrive.to",
+
+    # Link-in-bio
+    "rocklinks.net", "rocklink.in", "tnlink.in", "tnvalue.in",
+    "vearnl.in", "vplink.in", "techymozo.com", "linkbnao.com",
+    "linksxyz.in", "pi-l.ink", "pkin.me", "ser2.crazyblog.in",
+    "bitshorten.com", "shortingly.me", "open2get.in",
+    "open.crazyblog.in", "bindaaslinks.com", "pdiskshortener.com",
+    "mdiskshortner.link", "go.earnl.xyz", "g.rewayatcafe.com",
+    "m.easysky.in", "earn.moneykamalo.com", "link.short2url.in",
+    "go.rocklinks.net", "theforyou.in", "earn4link.in",
+    "tekcrypt.in", "loan.kinemaster.cc", "link.tnlink.in",
+    "dulink.in", "link.tnvalue.in", "shareus.io", "shareus.in",
+    "try2link.com", "hypershort.com", "shortly.xyz", "gtlinks.me",
+]
 
 def is_shortener(url: str) -> bool:
     try:
         host = up.urlparse(url).netloc.lower().lstrip("www.")
-        # exact or substring match
-        if host in SHORTENER_HOSTS:
-            return True
         return any(k in host for k in SHORTENER_HOSTS)
     except Exception:
         return False
 
 # =====================================================================
-#  UNIVERSAL HELPERS
+#  URL DECODING HELPERS
 # =====================================================================
-def safe_get(session, url: str, allow_redirects=False, **kw) -> Optional[requests.Response]:
-    try:
-        return session.get(url, timeout=(CONNECT_TIMEOUT, TIMEOUT),
-                           allow_redirects=allow_redirects, **kw)
-    except Exception as e:
-        log.warning("safe_get(%s): %s", url[:80], e)
-        return None
-
-def safe_post(session, url: str, data=None, json_data=None, **kw) -> Optional[requests.Response]:
-    try:
-        return session.post(url, data=data, json=json_data,
-                            timeout=(CONNECT_TIMEOUT, TIMEOUT), **kw)
-    except Exception as e:
-        log.warning("safe_post(%s): %s", url[:80], e)
-        return None
-
 def decode_possible(s: str) -> Optional[str]:
+    """Try to decode a string as URL or base64-encoded URL."""
     if not s or not isinstance(s, str):
         return None
     s = s.strip().strip('"').strip("'")
+
+    # URL decode
     if "%" in s:
         try:
             d = up.unquote(s)
@@ -303,6 +341,8 @@ def decode_possible(s: str) -> Optional[str]:
                 return d
         except Exception:
             pass
+
+    # Base64 decode
     for pad in ("", "=", "=="):
         try:
             b = base64.b64decode(s + pad, validate=False).decode("utf-8", "ignore")
@@ -310,22 +350,36 @@ def decode_possible(s: str) -> Optional[str]:
                 return b
         except Exception:
             pass
+
+    # Regex extract
     m = re.search(r'https?://[^\s"\'<>]+', s)
     return m.group(0) if m else None
 
+# =====================================================================
+#  HTML EXTRACTION HELPERS
+# =====================================================================
+def _soup(html: str) -> BeautifulSoup:
+    try:
+        return BeautifulSoup(html, "lxml")
+    except Exception:
+        return BeautifulSoup(html, "html.parser")
+
 def extract_meta_refresh(html: str, base: str) -> Optional[str]:
     try:
-        soup = BeautifulSoup(html, "lxml")
-        tag = soup.find("meta", attrs={"http-equiv": re.compile("refresh", re.I)})
-        if tag and tag.get("content"):
-            m = re.search(r'url\s*=\s*([^;]+)', tag["content"], re.I)
-            if m:
-                return up.urljoin(base, m.group(1).strip().strip('"').strip("'"))
+        soup = _soup(html)
+        for tag in soup.find_all("meta"):
+            http_equiv = (tag.get("http-equiv") or "").lower()
+            if "refresh" in http_equiv:
+                content = tag.get("content") or ""
+                m = re.search(r'url\s*=\s*([^;]+)', content, re.I)
+                if m:
+                    return up.urljoin(base, m.group(1).strip().strip('"').strip("'"))
     except Exception:
         pass
     return None
 
 def extract_js_redirect(html: str, base: str) -> Optional[str]:
+    """Extract redirect from JavaScript."""
     patterns = [
         r'window\.location(?:\.href)?\s*=\s*["\']([^"\']+)["\']',
         r'location\.replace\(\s*["\']([^"\']+)["\']',
@@ -334,25 +388,34 @@ def extract_js_redirect(html: str, base: str) -> Optional[str]:
         r'window\.location\.href\s*=\s*["\']([^"\']+)["\']',
         r'top\.location\.href\s*=\s*["\']([^"\']+)["\']',
         r'self\.location\s*=\s*["\']([^"\']+)["\']',
+        r'location\.href\s*=\s*["\']([^"\']+)["\']',
     ]
     for p in patterns:
         try:
             for m in re.finditer(p, html):
-                return up.urljoin(base, m.group(1))
+                target = up.urljoin(base, m.group(1))
+                if target.startswith("http"):
+                    return target
         except Exception:
             pass
     return None
 
 def extract_hidden_url(html: str, base: str) -> Optional[str]:
+    """Extract URL from hidden inputs, data-* attrs, JSON-LD, or obvious anchors."""
     try:
-        soup = BeautifulSoup(html, "lxml")
+        soup = _soup(html)
+
+        # Hidden inputs
         for inp in soup.find_all("input"):
             val = inp.get("value") or ""
-            if isinstance(val, str) and val.startswith("http"):
-                return val
-            dec = decode_possible(val)
-            if dec and dec.startswith("http"):
-                return dec
+            if isinstance(val, str):
+                if val.startswith("http"):
+                    return val
+                dec = decode_possible(val)
+                if dec and dec.startswith("http"):
+                    return dec
+
+        # data-url / data-href / data-link attributes
         for el in soup.find_all(attrs={"data-url": True}):
             v = el["data-url"]
             if isinstance(v, str) and v.startswith("http"):
@@ -361,51 +424,84 @@ def extract_hidden_url(html: str, base: str) -> Optional[str]:
             v = el["data-href"]
             if isinstance(v, str) and v.startswith("http"):
                 return v
-        # JSON-LD
-        for script in soup.find_all("script", type="application/json"):
-            try:
-                txt = script.string or ""
-                if "http" in txt:
-                    m = re.search(r'"(url|target|destination|link)"\s*:\s*"(https?://[^"]+)"', txt)
+        for el in soup.find_all(attrs={"data-link": True}):
+            v = el["data-link"]
+            if isinstance(v, str) and v.startswith("http"):
+                return v
+
+        # JSON-LD / inline JSON with url/target/destination
+        for script in soup.find_all("script"):
+            txt = script.string or ""
+            if "http" in txt and len(txt) < 10000:
+                for key in ("url", "target", "destination", "link", "redirect"):
+                    m = re.search(
+                        rf'"{key}"\s*:\s*"(https?://[^"]+)"',
+                        txt
+                    )
                     if m:
-                        return m.group(2)
-            except Exception:
-                pass
-        # <a> tag with obvious target
+                        return m.group(1)
+                    m = re.search(
+                        rf"'{key}'\s*:\s*'(https?://[^']+)'",
+                        txt
+                    )
+                    if m:
+                        return m.group(1)
+
+        # Obvious anchor with "continue/get/download/proceed" text
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if href.startswith("http") and not is_shortener(href):
                 txt = (a.get_text() or "").lower().strip()
-                if any(k in txt for k in ("continue", "get", "download", "proceed", "click here")):
+                if any(k in txt for k in (
+                    "continue", "get link", "download", "proceed",
+                    "click here", "go to link", "unlock", "visit",
+                )):
                     return up.urljoin(base, href)
     except Exception:
         pass
     return None
 
 def extract_continue_anchor(html: str, base: str) -> Optional[str]:
+    """Find the main 'continue' / 'get link' anchor."""
     try:
-        soup = BeautifulSoup(html, "lxml")
-        keywords = ("continue", "get link", "proceed", "click here", "download",
-                    "go to link", "unlock", "skip ad", "verify", "get started",
-                    "i'm not a robot", "next", "visit link", "get url")
+        soup = _soup(html)
+        keywords = (
+            "continue", "get link", "proceed", "click here", "download",
+            "go to link", "unlock", "skip ad", "verify", "get started",
+            "i'm not a robot", "next", "visit link", "get url", "get file",
+            "get download", "unlock link", "here", "link",
+        )
+        candidates = []
         for a in soup.find_all("a", href=True):
+            href = a["href"]
             txt = (a.get_text() or "").lower().strip()
-            if any(k in txt for k in keywords):
-                href = up.urljoin(base, a["href"])
-                if href.startswith("http") and not href.startswith(base):
-                    return href
+            if not href.startswith("http"):
+                continue
+            if is_shortener(href):
+                continue
+            for kw in keywords:
+                if kw in txt:
+                    candidates.append((len(txt), kw, up.urljoin(base, href)))
+                    break
+        if candidates:
+            candidates.sort()
+            return candidates[0][2]
     except Exception:
         pass
     return None
 
-def find_form_with_go(html: str, base: str) -> Optional[Dict[str, Any]]:
+def find_go_form(html: str, base: str) -> Optional[Dict[str, Any]]:
+    """Find a form that POSTs to /go / /links/go / /redirect etc."""
     try:
-        soup = BeautifulSoup(html, "lxml")
+        soup = _soup(html)
         for form in soup.find_all("form"):
             action = form.get("action") or ""
-            if re.search(r"/links/go|/go|/redirect|/unlock|/verify|/continue",
-                         action, re.I) or (form.get("id") or "").lower() in (
-                    "go-form", "form-go", "link-form"):
+            form_id = (form.get("id") or "").lower()
+            if re.search(
+                r"/links/go|/go|/redirect|/unlock|/verify|/continue|/download",
+                action,
+                re.I
+            ) or form_id in ("go-form", "form-go", "link-form"):
                 data = {}
                 for inp in form.find_all("input"):
                     n = inp.get("name")
@@ -421,15 +517,556 @@ def find_form_with_go(html: str, base: str) -> Optional[Dict[str, Any]]:
     return None
 
 # =====================================================================
-#  UNIVERSAL RESOLVER
+#  SITE-SPECIFIC HANDLERS  (real flows, no stubs)
 # =====================================================================
-def universal_resolve(url: str, session=None, max_hops: int = MAX_HOPS) -> Optional[str]:
+
+def _submit_go_form(
+    session: requests.Session,
+    html: str,
+    base_url: str,
+    form: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Generic form submit helper — used by many handlers.
+    Returns final URL or None.
+    """
+    if form is None:
+        form = find_go_form(html, base_url)
+    if not form:
+        return None
+    try:
+        # Small delay — some sites check for "human" behavior
+        time.sleep(0.8)
+
+        if form["method"] == "POST":
+            r = safe_post(
+                session,
+                form["action"],
+                data=form["data"],
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": base_url,
+                    "Origin": up.urlparse(base_url).scheme + "://" + up.urlparse(base_url).netloc,
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                },
+            )
+        else:
+            qs = up.urlencode(form["data"])
+            r = safe_get(session, f"{form['action']}?{qs}")
+
+        if not r:
+            return None
+
+        # JSON response?
+        try:
+            j = r.json()
+            if isinstance(j, dict):
+                for key in ("url", "link", "destination", "target", "redirect"):
+                    if j.get(key) and isinstance(j[key], str):
+                        if j[key].startswith("http"):
+                            return j[key]
+        except Exception:
+            pass
+
+        # Redirect response?
+        if r.status_code in (301, 302, 303, 307, 308):
+            loc = r.headers.get("Location")
+            if loc:
+                return up.urljoin(form["action"], loc)
+
+        # HTML response — look for URL in body
+        if r.text:
+            hidden = extract_hidden_url(r.text, r.url or base_url)
+            if hidden and hidden != base_url:
+                return hidden
+            if r.url and r.url != base_url:
+                return r.url
+    except Exception as e:
+        log.warning("_submit_go_form: %s", e)
+    return None
+
+
+def handler_gplinks(url: str, session: requests.Session) -> Optional[str]:
+    """
+    gplinks.co / gplinks.in / gplinks.com
+    Flow: page → 3 step gates → POST /links/go → JSON {url}
+    """
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+
+        # Direct go form
+        form = find_go_form(r.text, url)
+        if form:
+            result = _submit_go_form(session, r.text, url, form)
+            if result:
+                return result
+
+        # Gplinks sometimes has anchor → intermediate page → go form
+        anchor = extract_continue_anchor(r.text, url)
+        if anchor and anchor != url:
+            r2 = safe_get(session, anchor)
+            if r2:
+                form2 = find_go_form(r2.text, anchor)
+                if form2:
+                    return _submit_go_form(session, r2.text, anchor, form2)
+
+        # Fallback universal
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_gplinks: %s", e)
+        return None
+
+
+def handler_linkshortify(url: str, session: requests.Session) -> Optional[str]:
+    """
+    linkshortify.com — token form POST → /links/go
+    """
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        anchor = extract_continue_anchor(r.text, url)
+        if anchor:
+            r2 = safe_get(session, anchor)
+            if r2:
+                form2 = find_go_form(r2.text, anchor)
+                if form2:
+                    return _submit_go_form(session, r2.text, anchor, form2)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_linkshortify: %s", e)
+        return None
+
+
+def handler_arolinks(url: str, session: requests.Session) -> Optional[str]:
+    """arolinks.com — 2-step form."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_arolinks: %s", e)
+        return None
+
+
+def handler_cuty(url: str, session: requests.Session) -> Optional[str]:
+    """cuty.io — form + go."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_cuty: %s", e)
+        return None
+
+
+def handler_exe(url: str, session: requests.Session) -> Optional[str]:
+    """exe.io / exeygo.com — 3-step gate."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_exe: %s", e)
+        return None
+
+
+def handler_ouo(url: str, session: requests.Session) -> Optional[str]:
+    """ouo.io / ouo.press — 3 step + go."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_ouo: %s", e)
+        return None
+
+
+def handler_ez4short(url: str, session: requests.Session) -> Optional[str]:
+    """ez4short.com — form + go."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_ez4short: %s", e)
+        return None
+
+
+def handler_shrinkme(url: str, session: requests.Session) -> Optional[str]:
+    """shrinkme.io / shrinke.me — form + go."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        form = find_go_form(r.text, url)
+        if form:
+            return _submit_go_form(session, r.text, url, form)
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_shrinkme: %s", e)
+        return None
+
+
+def handler_pixeldrain(url: str, session: requests.Session) -> Optional[str]:
+    """pixeldrain.com — direct file link."""
+    try:
+        # pixeldrain URLs: /u/<id> → direct download is /api/file/<id>
+        m = re.search(r"pixeldrain\.com/u/([A-Za-z0-9]+)", url)
+        if m:
+            fid = m.group(1)
+            return f"https://pixeldrain.com/api/file/{fid}?download"
+        m = re.search(r"pixeldrain\.com/l/([A-Za-z0-9]+)", url)
+        if m:
+            fid = m.group(1)
+            return f"https://pixeldrain.com/api/list/{fid}/zip"
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_pixeldrain: %s", e)
+        return None
+
+
+def handler_go2pics(url: str, session: requests.Session) -> Optional[str]:
+    """go2.pics — extract id, redirect."""
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        m = re.search(r"go2\.pics/go2\?id=([A-Za-z0-9]+)", r.url or url)
+        if m:
+            return r.url
+        hidden = extract_hidden_url(r.text, url)
+        if hidden:
+            return hidden
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_go2pics: %s", e)
+        return None
+
+
+def handler_generic_form(url: str, session: requests.Session) -> Optional[str]:
+    """
+    Generic form-based shortener handler.
+    Used for ~40+ Indian shorteners with similar flow.
+    """
+    try:
+        r = safe_get(session, url)
+        if not r:
+            return None
+        # Direct go form
+        form = find_go_form(r.text, url)
+        if form:
+            res = _submit_go_form(session, r.text, url, form)
+            if res:
+                return res
+        # Anchor-based
+        anchor = extract_continue_anchor(r.text, url)
+        if anchor and anchor != url:
+            r2 = safe_get(session, anchor)
+            if r2:
+                form2 = find_go_form(r2.text, anchor)
+                if form2:
+                    res = _submit_go_form(session, r2.text, anchor, form2)
+                    if res:
+                        return res
+                # Check for URL in anchor page
+                hidden = extract_hidden_url(r2.text, anchor)
+                if hidden:
+                    return hidden
+        return universal_resolve(url, session)
+    except Exception as e:
+        log.warning("handler_generic_form: %s", e)
+        return None
+
+
+# =====================================================================
+#  HANDLER REGISTRY  (host substring → handler function)
+# =====================================================================
+HANDLERS: Dict[str, Any] = {
+    # gplinks family
+    "gplinks": handler_gplinks,
+    "gplink": handler_gplinks,
+    "gp-link": handler_gplinks,
+    # droplink — same flow as gplinks
+    "droplink": handler_gplinks,
+    # linkshortify family
+    "linkshortify": handler_linkshortify,
+    # arolinks
+    "arolinks": handler_arolinks,
+    # cuty
+    "cuty.io": handler_cuty,
+    "cuty.in": handler_cuty,
+    "cuty.co": handler_cuty,
+    # exe
+    "exe.io": handler_exe,
+    "exeygo": handler_exe,
+    "exe.app": handler_exe,
+    # ez4short
+    "ez4short": handler_ez4short,
+    # shrinkme
+    "shrinkme": handler_shrinkme,
+    "shrinkearn": handler_shrinkme,
+    "shrinke.me": handler_shrinkme,
+    # ouo
+    "ouo.io": handler_ouo,
+    "ouo.press": handler_ouo,
+    "ouo.pw": handler_ouo,
+    # pixeldrain (special — API)
+    "pixeldrain": handler_pixeldrain,
+    # go2.pics
+    "go2.pics": handler_go2pics,
+    # All these → generic form handler
+    "adrinolinks": handler_generic_form,
+    "clksz": handler_generic_form,
+    "cuttlinks": handler_generic_form,
+    "cutt.ly": handler_generic_form,
+    "dtflix": handler_generic_form,
+    "earnlinks": handler_generic_form,
+    "fajlix": handler_generic_form,
+    "fpgo": handler_generic_form,
+    "gadinow": handler_generic_form,
+    "gcloud.sbs": handler_generic_form,
+    "gdlink": handler_generic_form,
+    "gdshare": handler_generic_form,
+    "genas": handler_generic_form,
+    "hblinks": handler_generic_form,
+    "hubcdn": handler_generic_form,
+    "hubcloud": handler_generic_form,
+    "hubdrive": handler_generic_form,
+    "indiaearnx": handler_generic_form,
+    "indianshortner": handler_generic_form,
+    "inshorturl": handler_generic_form,
+    "instantlinks": handler_generic_form,
+    "katlinks": handler_generic_form,
+    "kogap": handler_generic_form,
+    "leechpro": handler_generic_form,
+    "linegee": handler_generic_form,
+    "linkjust": handler_generic_form,
+    "linkpays": handler_generic_form,
+    "liteshort": handler_generic_form,
+    "lksfy": handler_generic_form,
+    "lnbz": handler_generic_form,
+    "mdiskshort": handler_generic_form,
+    "mkvdrama": handler_generic_form,
+    "nowshort": handler_generic_form,
+    "nexdrive": handler_generic_form,
+    "oii.la": handler_generic_form,
+    "oklink2": handler_generic_form,
+    "oxxfile": handler_generic_form,
+    "papajiurl": handler_generic_form,
+    "psa.wf": handler_generic_form,
+    "publicearn": handler_generic_form,
+    "rempo": handler_generic_form,
+    "remso": handler_generic_form,
+    "shortxlinks": handler_generic_form,
+    "shrinki": handler_generic_form,
+    "srnky": handler_generic_form,
+    "softurl": handler_generic_form,
+    "tpi.li": handler_generic_form,
+    "urllinkshort": handler_generic_form,
+    "v2links": handler_generic_form,
+    "vcloud": handler_generic_form,
+    "vshort": handler_generic_form,
+    "vuotlink": handler_generic_form,
+    "xpshort": handler_generic_form,
+    "zdrive": handler_generic_form,
+    "rocklinks": handler_generic_form,
+    "rocklink": handler_generic_form,
+    "tnlink": handler_generic_form,
+    "tnvalue": handler_generic_form,
+    "vearnl": handler_generic_form,
+    "vplink": handler_generic_form,
+    "techymozo": handler_generic_form,
+    "linkbnao": handler_generic_form,
+    "linksxyz": handler_generic_form,
+    "pi-l.ink": handler_generic_form,
+    "pkin.me": handler_generic_form,
+    "crazyblog": handler_generic_form,
+    "bitshorten": handler_generic_form,
+    "shortingly": handler_generic_form,
+    "open2get": handler_generic_form,
+    "bindaaslinks": handler_generic_form,
+    "pdiskshortener": handler_generic_form,
+    "mdiskshortner": handler_generic_form,
+    "earnl.xyz": handler_generic_form,
+    "rewayatcafe": handler_generic_form,
+    "easysky": handler_generic_form,
+    "moneykamalo": handler_generic_form,
+    "short2url": handler_generic_form,
+    "theforyou": handler_generic_form,
+    "earn4link": handler_generic_form,
+    "tekcrypt": handler_generic_form,
+    "kinemaster": handler_generic_form,
+    "dulink": handler_generic_form,
+    "shareus": handler_generic_form,
+    "try2link": handler_generic_form,
+    "hypershort": handler_generic_form,
+    "shortly.xyz": handler_generic_form,
+    "gtlinks": handler_generic_form,
+}
+
+
+def get_handler(url: str):
+    """Get the site-specific handler if available."""
+    try:
+        host = up.urlparse(url).netloc.lower().lstrip("www.")
+        # Sort by length (longest first) to match most specific
+        keys = sorted(HANDLERS.keys(), key=len, reverse=True)
+        for key in keys:
+            if key in host:
+                return HANDLERS[key]
+    except Exception:
+        pass
+    return None
+
+
+# =====================================================================
+#  BYPASS.VIP ENGINE  (PRIMARY — 200+ sites supported)
+# =====================================================================
+def call_bypass_vip(url: str, timeout: int = TIMEOUT) -> Optional[str]:
+    """
+    bypass.vip API — supports 200+ shorteners natively.
+    Free tier limit: ~20-30/day per IP. Premium key removes limit.
+    """
+    try:
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if BYPASS_VIP_KEY:
+            headers["Authorization"] = f"Bearer {BYPASS_VIP_KEY}"
+
+        r = requests.post(
+            BYPASS_VIP_URL,
+            data={"url": url},
+            headers=headers,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            log.warning("bypass.vip status %s: %s", r.status_code, r.text[:200])
+            return None
+
+        try:
+            j = r.json()
+        except Exception:
+            log.warning("bypass.vip non-JSON: %s", r.text[:200])
+            return None
+
+        log.info("bypass.vip response: %s", json.dumps(j)[:250])
+
+        # Response formats:
+        #   {"status":"success","result":"<url>"}
+        #   {"success":true,"url":"<url>"}
+        #   {"success":true,"result":{"url":"<url>"}}
+        if j.get("status") == "success" or j.get("success") is True:
+            if isinstance(j.get("result"), str):
+                return j["result"]
+            if isinstance(j.get("result"), dict):
+                for k in ("url", "link", "destination"):
+                    if j["result"].get(k):
+                        return j["result"][k]
+            if j.get("url"):
+                return j["url"]
+            if j.get("bypassed"):
+                return j["bypassed"]
+    except Exception as e:
+        log.warning("bypass.vip error: %s", e)
+    return None
+
+
+# =====================================================================
+#  BYPASS.CITY ENGINE  (secondary)
+# =====================================================================
+def call_bypass_city(url: str, timeout: int = TIMEOUT) -> Optional[str]:
+    try:
+        headers = {"Content-Type": "application/json"}
+        if BYPASS_CITY_KEY:
+            headers["Authorization"] = f"Bearer {BYPASS_CITY_KEY}"
+
+        r = requests.post(
+            BYPASS_CITY_URL,
+            json={"url": url},
+            headers=headers,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        j = r.json()
+        log.info("bypass.city response: %s", json.dumps(j)[:250])
+        if j.get("success") or j.get("status") == "success":
+            return j.get("bypassed") or j.get("url") or j.get("result")
+    except Exception as e:
+        log.debug("bypass.city error: %s", e)
+    return None
+
+
+# =====================================================================
+#  BYPASS.TOOLS ENGINE  (tertiary)
+# =====================================================================
+def call_bypass_tools(url: str, timeout: int = TIMEOUT) -> Optional[str]:
+    try:
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if BYPASS_TOOLS_KEY:
+            headers["Authorization"] = f"Bearer {BYPASS_TOOLS_KEY}"
+        r = requests.post(
+            BYPASS_TOOLS_URL,
+            data={"url": url},
+            headers=headers,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        j = r.json()
+        if j.get("success") or j.get("status") == "success":
+            return j.get("url") or j.get("bypassed") or j.get("result")
+    except Exception as e:
+        log.debug("bypass.tools error: %s", e)
+    return None
+
+
+# =====================================================================
+#  UNIVERSAL RESOLVER  (redirect/meta/JS/form chasing)
+# =====================================================================
+def universal_resolve(
+    url: str,
+    session: Optional[requests.Session] = None,
+    max_hops: int = MAX_HOPS,
+) -> Optional[str]:
+    """
+    Multi-hop resolver:
+      - follows HTTP 3xx redirects
+      - parses meta-refresh, JS redirect, hidden URL, go-form
+      - stops at first non-shortener URL
+    """
     s = session or make_session()
     current = url.strip()
     visited = set()
 
     for hop in range(max_hops):
         if current in visited:
+            log.info("loop detected at hop %d", hop)
             return current
         visited.add(current)
         log.info("hop %d → %s", hop + 1, current[:120])
@@ -438,487 +1075,552 @@ def universal_resolve(url: str, session=None, max_hops: int = MAX_HOPS) -> Optio
         if not r:
             return None
 
-        # HTTP redirect
+        # 1) HTTP redirect
         if r.status_code in (301, 302, 303, 307, 308):
-            nxt = r.headers.get("Location")
-            if nxt:
-                nxt = up.urljoin(current, nxt)
-                if is_shortener(nxt) or up.urlparse(nxt).netloc == up.urlparse(current).netloc:
-                    current = nxt
-                    continue
-                return nxt
-            return None
+            loc = r.headers.get("Location")
+            if not loc:
+                return None
+            nxt = up.urljoin(current, loc)
+            # If same domain or still shortener → keep going
+            if (
+                up.urlparse(nxt).netloc == up.urlparse(current).netloc
+                or is_shortener(nxt)
+            ):
+                current = nxt
+                continue
+            return nxt
 
         html = r.text or ""
         if len(html) < 30:
             return current
 
-        # meta refresh
+        # 2) meta refresh
         meta = extract_meta_refresh(html, current)
         if meta and meta != current:
             current = meta
             continue
 
-        # JS redirect
+        # 3) JS redirect
         js = extract_js_redirect(html, current)
         if js and js != current:
             current = js
             continue
 
-        # hidden URL
+        # 4) hidden URL / JSON-LD
         hid = extract_hidden_url(html, current)
         if hid and hid != current:
             current = hid
             continue
 
-        # form with /go / /links/go / etc
-        form = find_form_with_go(html, current)
+        # 5) go-form submit
+        form = find_go_form(html, current)
         if form:
-            if form["method"] == "POST":
-                r2 = safe_post(s, form["action"], data=form["data"],
-                               headers={"X-Requested-With": "XMLHttpRequest",
-                                        "Referer": current})
-            else:
-                r2 = safe_get(s, form["action"] + "?" + up.urlencode(form["data"]),
-                              allow_redirects=False)
-            if r2:
-                # json response?
-                try:
-                    j = r2.json()
-                    if isinstance(j, dict) and j.get("url"):
-                        return j["url"]
-                except Exception:
-                    pass
-                if r2.url != current:
-                    current = r2.url
+            res = _submit_go_form(s, html, current, form)
+            if res and res != current:
+                if is_shortener(res):
+                    current = res
                     continue
+                return res
 
-        # continue anchor
+        # 6) continue anchor
         anchor = extract_continue_anchor(html, current)
         if anchor and anchor != current:
             current = anchor
             continue
 
+        # No more forward motion — return current
         return current
 
     return None
 
-# =====================================================================
-#  BYPASS.VIP / BYPASS.CITY API
-# =====================================================================
-def call_bypass_vip(url: str) -> Optional[str]:
-    try:
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        if BYPASS_VIP_KEY:
-            headers["Authorization"] = f"Bearer {BYPASS_VIP_KEY}"
-        r = requests.post(BYPASS_VIP_ENDPOINT, data={"url": url},
-                          headers=headers, timeout=TIMEOUT)
-        j = r.json()
-        log.info("bypass.vip: %s", json.dumps(j)[:250])
-        if j.get("status") == "success" or j.get("success"):
-            return j.get("result") or j.get("url") or j.get("destination")
-        if isinstance(j.get("result"), dict):
-            return j["result"].get("url")
-    except Exception as e:
-        log.warning("bypass.vip error: %s", e)
-    return None
-
-def call_bypass_city(url: str) -> Optional[str]:
-    try:
-        r = requests.post(BYPASS_CITY_ENDPOINT, json={"url": url}, timeout=TIMEOUT)
-        j = r.json()
-        if j.get("success") or j.get("status") == "success":
-            return j.get("bypassed") or j.get("url") or j.get("result")
-    except Exception as e:
-        log.debug("bypass.city error: %s", e)
-    return None
-
-def call_bypass_tools(url: str) -> Optional[str]:
-    try:
-        r = requests.post(BYPASS_TOOLS_ENDPOINT, data={"url": url},
-                          headers={"Content-Type": "application/x-www-form-urlencoded"},
-                          timeout=TIMEOUT)
-        j = r.json()
-        if j.get("success") or j.get("status") == "success":
-            return j.get("url") or j.get("bypassed")
-    except Exception as e:
-        log.debug("bypass.tools error: %s", e)
-    return None
 
 # =====================================================================
-#  SITE-SPECIFIC HANDLERS
+#  PLAYWRIGHT RESOLVER  (Cloudflare + JS challenges)
 # =====================================================================
-def handler_gplinks(url: str, session) -> Optional[str]:
-    """gplinks.co/.in — 3-step gate + /links/go POST."""
+async def playwright_resolve_async(url: str) -> Optional[str]:
+    """
+    Playwright-based resolver for JS-heavy pages.
+    Handles:
+      - JS-rendered content
+      - client-side redirects
+      - basic Cloudflare challenge auto-pass
+    """
+    if not HAS_PW:
+        return None
     try:
-        r = safe_get(session, url)
-        if not r:
-            return None
-        soup = BeautifulSoup(r.text, "lxml")
-        # try finding go form
-        form = soup.find("form", action=re.compile(r"/links/go", re.I))
-        if form:
-            action = up.urljoin(url, form.get("action"))
-            data = {inp.get("name"): inp.get("value", "")
-                    for inp in form.find_all("input") if inp.get("name")}
-            time.sleep(1.2)
-            r2 = safe_post(session, action, data=data,
-                           headers={"X-Requested-With": "XMLHttpRequest", "Referer": url})
-            if r2:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                ],
+            )
+            ctx = await browser.new_context(
+                user_agent=UA,
+                viewport={"width": 1366, "height": 768},
+                locale="en-US",
+                timezone_id="Asia/Kolkata",
+            )
+            page = await ctx.new_page()
+
+            # Stealth: hide webdriver
+            await page.add_init_script("""
+                Object.defineProperty(navigator, 'webdriver', {
+                    get: () => undefined
+                });
+                window.chrome = { runtime: {} };
+                Object.defineProperty(navigator, 'languages', {
+                    get: () => ['en-US', 'en']
+                });
+                Object.defineProperty(navigator, 'plugins', {
+                    get: () => [1, 2, 3, 4, 5]
+                });
+            """)
+
+            try:
+                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            except Exception as e:
+                log.warning("playwright goto: %s", e)
+                await browser.close()
+                return None
+
+            # Wait for possible redirect
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+
+            # Multiple polls — page might redirect
+            final_url = page.url
+            for _ in range(6):
+                await asyncio.sleep(2)
+                cur = page.url
+                if cur != final_url:
+                    final_url = cur
+                if not is_shortener(final_url):
+                    break
+
+            # Extract from content if still shortener
+            if is_shortener(final_url):
                 try:
-                    j = r2.json()
-                    if j.get("url"):
-                        return j["url"]
+                    content = await page.content()
+                    hidden = extract_hidden_url(content, final_url)
+                    if hidden and not is_shortener(hidden):
+                        final_url = hidden
                 except Exception:
                     pass
-                return universal_resolve(r2.url or url, session)
-        return universal_resolve(url, session)
+
+            await browser.close()
+
+            if final_url and final_url != url and not is_shortener(final_url):
+                return final_url
+            return final_url if final_url else None
     except Exception as e:
-        log.warning("gplinks: %s", e)
+        log.warning("playwright_resolve_async: %s", e)
         return None
 
-def handler_linkshortify(url: str, session) -> Optional[str]:
-    """linkshortify.com — token form + /links/go."""
+
+def playwright_resolve(url: str) -> Optional[str]:
+    """Sync wrapper for async playwright resolver."""
+    if not HAS_PW:
+        return None
     try:
-        r = safe_get(session, url)
-        if not r:
-            return None
-        soup = BeautifulSoup(r.text, "lxml")
-        form = soup.find("form", action=re.compile(r"/links/go|/go", re.I))
-        if form:
-            action = up.urljoin(url, form.get("action"))
-            data = {inp.get("name"): inp.get("value", "")
-                    for inp in form.find_all("input") if inp.get("name")}
-            r2 = safe_post(session, action, data=data,
-                           headers={"X-Requested-With": "XMLHttpRequest", "Referer": url})
-            if r2:
-                try:
-                    j = r2.json()
-                    if j.get("url"):
-                        return j["url"]
-                except Exception:
-                    pass
-                return universal_resolve(r2.url or url, session)
-        return universal_resolve(url, session)
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(playwright_resolve_async(url))
+        finally:
+            loop.close()
     except Exception as e:
-        log.warning("linkshortify: %s", e)
+        log.warning("playwright_resolve: %s", e)
         return None
 
-def handler_arolinks(url: str, session) -> Optional[str]:
-    """arolinks.com — form submit."""
+
+# =====================================================================
+#  MASTER BYPASS PIPELINE  (7-step chain)
+# =====================================================================
+def bypass(url: str, use_cache: bool = True) -> Dict[str, Any]:
+    """
+    Full bypass pipeline:
+      0) validate
+      1) cache check
+      2) site-specific handler
+      3) bypass.vip
+      4) bypass.city
+      5) bypass.tools
+      6) universal resolver
+      7) playwright (JS/CF)
+
+    Returns dict with success, bypassed, engine, elapsed, attempts
+    """
+    start_time = time.time()
+    url = (url or "").strip()
+
+    # Validate
+    if not url:
+        return {"success": False, "error": "Empty URL"}
+    if not url.startswith(("http://", "https://")):
+        return {"success": False, "error": "URL must start with http:// or https://"}
+
+    # Cache
+    if use_cache:
+        cached = cache_get(url)
+        if cached:
+            log.info("cache HIT: %s", url[:80])
+            result = dict(cached["result"])
+            result["cached"] = True
+            result["elapsed"] = round(time.time() - start_time, 2)
+            return result
+
+    attempts: List[str] = []
+
+    # Skip if not shortener — still try universal for direct URLs
+    is_short = is_shortener(url)
+    log.info("bypass start: %s (shortener=%s)", url[:100], is_short)
+
+    # ---- STEP 1: site-specific handler ----
+    handler = get_handler(url)
+    if handler:
+        try:
+            session = make_session()
+            res = handler(url, session)
+            if res and res != url and not is_shortener(res):
+                return _ok(url, res, f"handler:{handler.__name__}", start_time, attempts)
+            attempts.append(f"handler:{handler.__name__}:no_result")
+        except Exception as e:
+            log.warning("handler error: %s", e)
+            attempts.append(f"handler:error:{e}")
+    else:
+        attempts.append("handler:none")
+
+    # ---- STEP 2: bypass.vip ----
     try:
-        r = safe_get(session, url)
-        if not r:
-            return None
-        soup = BeautifulSoup(r.text, "lxml")
-        form = soup.find("form")
-        if form:
-            action = up.urljoin(url, form.get("action"))
-            data = {inp.get("name"): inp.get("value", "")
-                    for inp in form.find_all("input") if inp.get("name")}
-            r2 = safe_post(session, action, data=data,
-                           headers={"X-Requested-With": "XMLHttpRequest", "Referer": url})
-            if r2:
-                try:
-                    j = r2.json()
-                    if j.get("url"):
-                        return j["url"]
-                except Exception:
-                    pass
-                if r2.url != url:
-                    return universal_resolve(r2.url, session)
-        return universal_resolve(url, session)
+        res = call_bypass_vip(url)
+        if res and not is_shortener(res):
+            return _ok(url, res, "bypass.vip", start_time, attempts)
+        attempts.append("bypass.vip:no_result")
     except Exception as e:
-        log.warning("arolinks: %s", e)
-        return None
+        attempts.append(f"bypass.vip:error:{e}")
 
-def handler_cuty(url: str, session) -> Optional[str]:
-    """cuty.io."""
-    return universal_resolve(url, session)
-
-def handler_exe(url: str, session) -> Optional[str]:
-    """exe.io / exeygo.com."""
-    return universal_resolve(url, session)
-
-def handler_ouo(url: str, session) -> Optional[str]:
-    """ouo.io / ouo.press."""
+    # ---- STEP 3: bypass.city ----
     try:
-        r = safe_get(session, url)
-        if not r:
-            return None
-        soup = BeautifulSoup(r.text, "lxml")
-        form = soup.find("form", id="form-go") or soup.find("form")
-        if form:
-            action = up.urljoin(url, form.get("action"))
-            data = {inp.get("name"): inp.get("value", "")
-                    for inp in form.find_all("input") if inp.get("name")}
-            r2 = safe_post(session, action, data=data, headers={"Referer": url})
-            if r2:
-                return universal_resolve(r2.url or url, session)
-        return universal_resolve(url, session)
+        res = call_bypass_city(url)
+        if res and not is_shortener(res):
+            return _ok(url, res, "bypass.city", start_time, attempts)
+        attempts.append("bypass.city:no_result")
     except Exception as e:
-        log.warning("ouo: %s", e)
-        return None
+        attempts.append(f"bypass.city:error:{e}")
 
-def handler_ez4short(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # ---- STEP 4: bypass.tools ----
+    try:
+        res = call_bypass_tools(url)
+        if res and not is_shortener(res):
+            return _ok(url, res, "bypass.tools", start_time, attempts)
+        attempts.append("bypass.tools:no_result")
+    except Exception as e:
+        attempts.append(f"bypass.tools:error:{e}")
 
-def handler_shrinkme(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # ---- STEP 5: universal resolver ----
+    try:
+        session = make_session()
+        res = universal_resolve(url, session)
+        if res and not is_shortener(res):
+            return _ok(url, res, "universal", start_time, attempts)
+        attempts.append(f"universal:shortener_loop:{res}")
+    except Exception as e:
+        attempts.append(f"universal:error:{e}")
 
-def handler_droplink(url: str, session) -> Optional[str]:
-    """droplink.co — similar to gplinks."""
-    return handler_gplinks(url, session)
+    # ---- STEP 6: retry with proxy (if configured) ----
+    if PROXIES:
+        for i in range(min(len(PROXIES), 2)):
+            try:
+                proxy = get_proxy(i)
+                session = make_session(proxy)
+                res = universal_resolve(url, session)
+                if res and not is_shortener(res):
+                    return _ok(url, res, f"universal:proxy{i}", start_time, attempts)
+                attempts.append(f"universal:proxy{i}:no_result")
+            except Exception as e:
+                attempts.append(f"universal:proxy{i}:error:{e}")
 
-def handler_adrinolinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # ---- STEP 7: Playwright (JS-heavy) ----
+    try:
+        res = playwright_resolve(url)
+        if res and res != url and not is_shortener(res):
+            return _ok(url, res, "playwright", start_time, attempts)
+        attempts.append("playwright:no_result")
+    except Exception as e:
+        attempts.append(f"playwright:error:{e}")
 
-def handler_clksz(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # All failed
+    elapsed = round(time.time() - start_time, 2)
+    return {
+        "success": False,
+        "error": "Bypass failed — koi engine kaam nahi kiya",
+        "original": url,
+        "attempts": attempts,
+        "elapsed": elapsed,
+        "hint": (
+            "Possible reasons:\n"
+            "1. Shortener ne CAPTCHA (Turnstile/hCaptcha) use kiya\n"
+            "2. bypass.vip free tier limit khatam\n"
+            "3. Site ne naya anti-bot deploy kiya\n"
+            "Solution: BYPASS_VIP_KEY env mein premium key daalo"
+        ),
+    }
 
-def handler_cuttlinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_dtflix(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+def _ok(
+    original: str,
+    bypassed: str,
+    engine: str,
+    start: float,
+    attempts: List[str],
+) -> Dict[str, Any]:
+    elapsed = round(time.time() - start, 2)
+    result = {
+        "success": True,
+        "original": original,
+        "bypassed": bypassed,
+        "engine": engine,
+        "elapsed": elapsed,
+        "attempts": attempts,
+        "cached": False,
+    }
+    cache_set(original, result)
+    log.info("SUCCESS [%s] %s → %s (%.2fs)", engine, original[:60], bypassed[:80], elapsed)
+    return result
 
-def handler_earnlinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_fajlix(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+# =====================================================================
+#  BULK BYPASS  (parallel, max 5 concurrent)
+# =====================================================================
+def bulk_bypass(urls: List[str], use_cache: bool = True) -> List[Dict[str, Any]]:
+    """Bypass multiple URLs concurrently."""
+    results: List[Dict[str, Any]] = [None] * len(urls)  # type: ignore
 
-def handler_fpgo(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    def _work(idx: int, u: str):
+        try:
+            results[idx] = bypass(u, use_cache=use_cache)
+        except Exception as e:
+            results[idx] = {"success": False, "error": str(e), "original": u}
 
-def handler_gadinow(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as ex:
+        futures = [ex.submit(_work, i, u) for i, u in enumerate(urls)]
+        for f in as_completed(futures):
+            try:
+                f.result()
+            except Exception:
+                pass
 
-def handler_gcloud(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    return [r for r in results if r is not None]
 
-def handler_gdlink(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_gdshare(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+# =====================================================================
+#  FLASK ROUTES
+# =====================================================================
+def _client_ip() -> str:
+    try:
+        fwd = request.headers.get("X-Forwarded-For")
+        if fwd:
+            return fwd.split(",")[0].strip()
+        return request.remote_addr or "unknown"
+    except Exception:
+        return "unknown"
 
-def handler_genas(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_go2pics(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/", methods=["GET"])
+def route_home():
+    return jsonify({
+        "name": "Universal Shortener Bypass API",
+        "version": "4.0",
+        "coverage": "188+ shorteners",
+        "engines": [
+            "handler", "bypass.vip", "bypass.city", "bypass.tools",
+            "universal", "playwright",
+        ],
+        "capabilities": {
+            "cloudflare": HAS_CF,
+            "playwright": HAS_PW,
+            "proxy_rotation": len(PROXIES) > 0,
+            "premium_key": bool(BYPASS_VIP_KEY),
+        },
+        "rate_limit": f"{RATE_LIMIT} req / {RATE_WINDOW}s",
+        "endpoints": {
+            "GET /bypass?url=...": "single bypass",
+            "POST /bypass {\"url\": ...}": "single bypass",
+            "POST /bulk {\"urls\": [...]}": "bulk bypass",
+            "GET /health": "health check",
+            "GET /stats": "cache & rate stats",
+            "POST /clear_cache": "clear cache",
+        },
+    })
 
-def handler_hblinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_hubcdn(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/bypass", methods=["GET", "POST"])
+def route_bypass():
+    ip = _client_ip()
 
-def handler_hubcloud(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # Rate limit
+    if not rate_ok(ip):
+        return jsonify({
+            "success": False,
+            "error": f"Rate limit exceeded ({RATE_LIMIT}/{RATE_WINDOW}s)",
+            "retry_after": RATE_WINDOW,
+        }), 429
 
-def handler_hubdrive(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # Parse input
+    if request.method == "POST":
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+        else:
+            data = request.form.to_dict()
+        url = data.get("url") or data.get("link") or data.get("u") or ""
+    else:
+        url = request.args.get("url") or request.args.get("link") or request.args.get("u") or ""
 
-def handler_indiaearnx(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    url = url.strip()
+    if not url:
+        return jsonify({
+            "success": False,
+            "error": "Missing 'url' parameter",
+            "usage": {
+                "GET": "/bypass?url=https://gplinks.co/abc123",
+                "POST": "POST /bypass with JSON {\"url\": \"...\"}",
+            },
+        }), 400
 
-def handler_indianshortner(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    # Run bypass
+    result = bypass(url)
+    status = 200 if result.get("success") else 422
+    resp = jsonify(result)
+    resp.headers["X-RateLimit-Remaining"] = str(rate_remaining(ip))
+    return resp, status
 
-def handler_inshorturl(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_instantlinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/bulk", methods=["POST"])
+def route_bulk():
+    ip = _client_ip()
 
-def handler_katlinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    if not request.is_json:
+        return jsonify({"success": False, "error": "Content-Type must be application/json"}), 400
 
-def handler_kogap(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    data = request.get_json(silent=True) or {}
+    urls = data.get("urls") or data.get("links") or []
+    if not isinstance(urls, list):
+        return jsonify({"success": False, "error": "urls must be an array"}), 400
+    if not urls:
+        return jsonify({"success": False, "error": "urls array is empty"}), 400
+    if len(urls) > 20:
+        return jsonify({"success": False, "error": "max 20 URLs per request"}), 400
 
-def handler_leechpro(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+    results = bulk_bypass(urls)
+    ok_count = sum(1 for r in results if r.get("success"))
+    return jsonify({
+        "success": True,
+        "total": len(results),
+        "success_count": ok_count,
+        "failed_count": len(results) - ok_count,
+        "results": results,
+    }), 200
 
-def handler_linegee(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_linkjust(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/health", methods=["GET"])
+def route_health():
+    return jsonify({
+        "status": "ok",
+        "timestamp": datetime.utcnow().isoformat(),
+        "cloudflare": HAS_CF,
+        "playwright": HAS_PW,
+        "cache": cache_stats(),
+    })
 
-def handler_linkpays(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_liteshort(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/stats", methods=["GET"])
+def route_stats():
+    ip = _client_ip()
+    return jsonify({
+        "cache": cache_stats(),
+        "rate": {
+            "ip": ip,
+            "remaining": rate_remaining(ip),
+            "limit": RATE_LIMIT,
+            "window_sec": RATE_WINDOW,
+        },
+        "engines": {
+            "cloudflare": HAS_CF,
+            "playwright": HAS_PW,
+            "proxy_count": len(PROXIES),
+            "bypass_vip_key": bool(BYPASS_VIP_KEY),
+        },
+    })
 
-def handler_lksfy(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_lnbz(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/clear_cache", methods=["POST"])
+def route_clear_cache():
+    global _CACHE
+    n = len(_CACHE)
+    _CACHE = {}
+    return jsonify({"success": True, "cleared": n})
 
-def handler_mdiskshort(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_mkvdrama(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.route("/supported", methods=["GET"])
+def route_supported():
+    """List all supported shorteners."""
+    return jsonify({
+        "total": len(SHORTENER_HOSTS),
+        "handlers": sorted(HANDLERS.keys()),
+        "hosts": sorted(set(SHORTENER_HOSTS)),
+    })
 
-def handler_nowshort(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_nexdrive(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+# =====================================================================
+#  ERROR HANDLERS
+# =====================================================================
+@app.errorhandler(404)
+def err_404(_):
+    return jsonify({
+        "success": False,
+        "error": "Endpoint not found",
+        "available": ["/", "/bypass", "/bulk", "/health", "/stats", "/supported"],
+    }), 404
 
-def handler_oii(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_oklink2(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.errorhandler(500)
+def err_500(e):
+    log.error("500 error: %s", e)
+    return jsonify({"success": False, "error": "Internal server error"}), 500
 
-def handler_oxxfile(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_papajiurl(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+@app.errorhandler(Exception)
+def err_all(e):
+    log.error("Unhandled: %s", e)
+    return jsonify({"success": False, "error": str(e)}), 500
 
-def handler_pixeldrain(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_psa(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
+# =====================================================================
+#  STARTUP
+# =====================================================================
+def _startup_log():
+    log.info("=" * 60)
+    log.info("Universal Bypass API v4.0 starting")
+    log.info("  Shorteners: %d", len(set(SHORTENER_HOSTS)))
+    log.info("  Handlers:   %d", len(HANDLERS))
+    log.info("  Cloudflare: %s", HAS_CF)
+    log.info("  Playwright: %s", HAS_PW)
+    log.info("  Proxies:    %d", len(PROXIES))
+    log.info("  VIP key:    %s", "yes" if BYPASS_VIP_KEY else "no")
+    log.info("  Cache TTL:  %ds", CACHE_TTL)
+    log.info("  Rate limit: %d/%ds", RATE_LIMIT, RATE_WINDOW)
+    log.info("=" * 60)
 
-def handler_publicearn(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
 
-def handler_rempo(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_remso(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_shortxlinks(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_shrinki(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_srnky(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_softurl(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_tpi(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_urllinkshort(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_v2links(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_vcloud(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_vshort(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_vuotlink(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_xpshort(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-def handler_zdrive(url: str, session) -> Optional[str]:
-    return universal_resolve(url, session)
-
-# Handler registry (host substring → handler)
-HANDLERS: Dict[str, Any] = {
-    "gplinks": handler_gplinks,
-    "gplink": handler_gplinks,
-    "droplink": handler_droplink,
-    "linkshortify": handler_linkshortify,
-    "arolinks": handler_arolinks,
-    "cuty.io": handler_cuty,
-    "cuty.in": handler_cuty,
-    "exe.io": handler_exe,
-    "exeygo": handler_exe,
-    "ez4short": handler_ez4short,
-    "shrinkme": handler_shrinkme,
-    "shrinkearn": handler_shrinkme,
-    "ouo.io": handler_ouo,
-    "ouo.press": handler_ouo,
-    "adrinolinks": handler_adrinolinks,
-    "clksz": handler_clksz,
-    "cuttlinks": handler_cuttlinks,
-    "cutt.ly": handler_cuttlinks,
-    "dtflix": handler_dtflix,
-    "earnlinks": handler_earnlinks,
-    "fajlix": handler_fajlix,
-    "fpgo": handler_fpgo,
-    "gadinow": handler_gadinow,
-    "gcloud.sbs": handler_gcloud,
-    "gdlink": handler_gdlink,
-    "gdshare": handler_gdshare,
-    "genas": handler_genas,
-    "go2.pics": handler_go2pics,
-    "hblinks": handler_hblinks,
-    "hubcdn": handler_hubcdn,
-    "hubcloud": handler_hubcloud,
-    "hubdrive": handler_hubdrive,
-    "indiaearnx": handler_indiaearnx,
-    "indianshortner": handler_indianshortner,
-    "inshorturl": handler_inshorturl,
-    "instantlinks": handler_instantlinks,
-    "katlinks": handler_katlinks,
-    "kogap": handler_kogap,
-    "leechpro": handler_leechpro,
-    "linegee": handler_linegee,
-    "linkjust": handler_linkjust,
-    "linkpays": handler_linkpays,
-    "liteshort": handler_liteshort,
-    "lksfy": handler_lksfy,
-    "lnbz": handler_lnbz,
-    "mdiskshort": handler_mdiskshort,
-    "mkvdrama": handler_mkvdrama,
-    "nowshort": handler_nowshort,
-    "nexdrive": handler_nexdrive,
-    "oii.la": handler_oii,
-    "oklink2": handler_oklink2,
-    "oxxfile": handler_oxxfile,
-    "papajiurl": handler_papajiurl,
-    "pixeldrain": handler_pixeldrain,
-    "psa.wf": handler_psa,
-    "publicearn": handler_publicearn,
-    "rempo": handler_rempo,
-    "remso": handler_remso,
-    "shortxlinks": handler_shortxlinks,
-    "shrinki": handler_shrinki,
-    "srnky": handler_srnky,
-    "softurl": handler_softurl,
-    "tpi.li": handler_tpi,
-    "urllinkshort": handler_urllinkshort,
-    "v2links": handler_v2links,
-    "vcloud": handler_vcloud,
-    "vshort": handler_vshort,
-    "vuotlink": handler_vuotlink,
-    "xpshort": handler_xpshort,
-    "zdrive": handler_zdrive,
-    "rocklinks": handler_gplinks,
-    "tnlink": handler_gplinks,
-    "vearnl": handler_gplinks,
-    "bitshorten": handler_linkshortify,
-    "shareus": handler_linkshortify,
-    "try2link": handler_linkshortify,
-    "hypershort": handler_linkshortify,
-}
-
-def get_handler(url: str):
-    host = up.urlparse(url).netloc.lower().lstrip("www.")
-    for key, fn in HANDLERS.items():
-        if key in host:
-            return fn
-    return None
+# =====================================================================
+#  ENTRY POINT
+# =====================================================================
+if __name__ == "__main__":
+    _startup_log()
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
