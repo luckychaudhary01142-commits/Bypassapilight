@@ -1,4 +1,5 @@
 flask
-gunicorn
-cryptg
-telethon
+flask-cors
+requests
+beautifulsoup4
+cloudscraper
